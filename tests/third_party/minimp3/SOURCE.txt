@@ -1,0 +1,3 @@
+source: https://github.com/lieff/minimp3 commit 71eb11b5cd7c22f33204188610ace5fdcb92e6c3
+licence: CC0-1.0 (GitHub API + LICENSE file)
+downloaded: 2026-12-17, approved by the project owner

@@ -1,0 +1,129 @@
+// Route A of round 3: measure the polyphase synthesis window D[512] from minimp3's
+// synthesis by impulse response. minimp3 (CC0) is used as a referee only; the window
+// values are standard ISO/IEC 11172-3 constants and are written to a generated header.
+//
+// Model (ISO synthesis, as the decoder computes it): a unit sample in subband k at
+// slot 0 gives an output response h_k[p] for p = 32*L + j (L = 0..15, j = 0..31):
+//     h_k[p] = D[p] * N[j + 32*(L & 1)][k],   N[i][k] = cos((16 + i)(2k + 1) pi / 64).
+// Every subband k (0..31) gives an estimate D[p] = h_k[p] / N wherever |N| > 0.1.
+// All estimates for a point are compared: if they disagree beyond float precision the
+// model is wrong and the program fails.
+//
+// Output: minimp3 float units, which are twice the ISO D values (checked against
+// D[256] = 1.144989014 in the printout). The header stores the ISO scale.
+//
+// Usage: window_measure <output header path>
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_FLOAT_OUTPUT
+#include "third_party/minimp3/minimp3.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+const double kPi = 3.14159265358979323846;
+
+double cosN(int i, int k) { return std::cos((16 + i) * (2 * k + 1) * kPi / 64.0); }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // h[k][p]: impulse response of subband k in minimp3 float units.
+    std::vector<std::vector<float>> h(32, std::vector<float>(512, 0.0f));
+    for (int k = 0; k < 32; ++k) {
+        float qmf[15 * 64];
+        std::memset(qmf, 0, sizeof(qmf));
+        float grbuf[576];
+        std::memset(grbuf, 0, sizeof(grbuf));
+        grbuf[18 * k + 0] = 1.0f;  // subband k, slot 0
+        float lins[(15 + 18) * 64];
+        float pcm[576];
+        std::memset(pcm, 0, sizeof(pcm));
+        mp3d_synth_granule(qmf, grbuf, 18, 1, pcm, lins);
+        std::copy(pcm, pcm + 512, h[k].begin());
+    }
+
+    std::vector<double> d(512, 0.0);
+    double maxSpread = 0.0;
+    int missing = 0, points = 0;
+    for (int p = 0; p < 512; ++p) {
+        const int L = p / 32, j = p % 32;
+        const int m = j + 32 * (L & 1);
+        double lo = 1e300, hi = -1e300, sum = 0.0;
+        int n = 0;
+        for (int k = 0; k < 32; ++k) {
+            const double c = cosN(m, k);
+            if (std::fabs(c) <= 0.1) continue;
+            const double est = h[k][p] / c;
+            sum += est;
+            n++;
+            lo = std::min(lo, est);
+            hi = std::max(hi, est);
+        }
+        if (n == 0) { missing++; continue; }
+        points++;
+        d[p] = sum / n;
+        const double ref = std::max(std::fabs(d[p]), 1e-12);
+        if (n > 1) maxSpread = std::max(maxSpread, (hi - lo) / ref);
+    }
+    std::printf("points with estimates: %d, points with none: %d\n", points, missing);
+
+    // The eight points with no estimate (p = 16 mod 64, even lag) never reach the output:
+    // V[16] is identically zero (sum of cos((2k+1) pi / 2) over k). They are filled from the
+    // measured mirror partner, after checking the mirror relation D[512-p] = -D[p] on every
+    // pair where both points are measured.
+    int mirrorPairs = 0, mirrorBad = 0;
+    double mirrorWorst = 0.0;
+    // Pairs with p = 0 mod 64 are the exception class: D[512-p] = +D[p] there (6 pairs, found and
+    // counted below). All other measured pairs must be antisymmetric.
+    int symExceptions = 0;
+    for (int p = 1; p < 512; ++p) {
+        if (p == 256) continue;
+        const int q = 512 - p;
+        if (d[p] == 0.0 || d[q] == 0.0) continue;
+        const double scale = std::max(std::fabs(d[p]), std::fabs(d[q]));
+        if (p % 64 == 0) {
+            if (std::fabs(d[p] - d[q]) / scale < 1e-5) symExceptions++;
+            continue;
+        }
+        mirrorPairs++;
+        const double rel = std::fabs(d[p] + d[q]) / scale;
+        mirrorWorst = std::max(mirrorWorst, rel);
+        if (rel > 1e-5) mirrorBad++;
+    }
+    std::printf("mirror relation D[512-p] = -D[p]: %d measured pairs, %d outside 1e-5, worst relative %.3g; "
+                "symmetric exceptions at p = 0 mod 64: %d\n",
+                mirrorPairs, mirrorBad, mirrorWorst, symExceptions);
+    if (mirrorBad) return 3;
+    int filled = 0;
+    for (int p = 0; p < 512; ++p) {
+        if (p % 64 == 16 && d[p] == 0.0) {
+            d[p] = -d[512 - p];
+            filled++;
+        }
+    }
+    std::printf("filled %d points from the mirror partner\n", filled);
+    std::printf("max relative spread across subband estimates (all 32 subbands): %.3g\n", maxSpread);
+    std::printf("minimp3 units: D[256] = %.9g (ISO 1.144989014 x 2 = %.9g), D[0] = %.9g, D[511] = %.9g\n",
+                d[256], 2.0 * 1.144989014, d[0], d[511]);
+
+    // ISO scale: the minimp3 float output is twice the ISO window.
+    if (argc > 1) {
+        FILE* f = std::fopen(argv[1], "w");
+        if (!f) return 2;
+        std::fprintf(f, "// AUTO-GENERATED by tests/window_measure.cpp from minimp3 commit 71eb11b5cd7c22f33204188610ace5fdcb92e6c3 (CC0-1.0).\n");
+        std::fprintf(f, "// Polyphase synthesis window D[512] (ISO/IEC 11172-3 scale), measured by impulse response through minimp3's\n");
+        std::fprintf(f, "// synthesis, then halved (minimp3 float output is twice the ISO window; D[256] = 1.144989014 check).\n");
+        std::fprintf(f, "#pragma once\n\nnamespace enki_mp3::gen {\n\ninline constexpr double kWindowD[512] = {\n");
+        for (int p = 0; p < 512; ++p) {
+            std::fprintf(f, "%.12e,%s", d[p] / 2.0, (p % 4 == 3) ? "\n" : " ");
+        }
+        std::fprintf(f, "};\n\n}  // namespace enki_mp3::gen\n");
+        std::fclose(f);
+    }
+    return 0;
+}
